@@ -10,6 +10,7 @@ import torch.nn as nn
 from cyclescale.optimizer import CrossPPOptimizerSharder
 from cyclescale.runtime import PipelineRuntime
 from cyclescale.schedule import ExecutionPlan
+from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer
@@ -18,16 +19,23 @@ from megatron.core.transformer.transformer_layer import TransformerLayer
 class MegatronLayerWrapper(nn.Module):
     """Thin wrapper adapting a Megatron-Core TransformerLayer to `(hidden) -> hidden`."""
 
-    def __init__(self, layer: TransformerLayer, rotary_pos_emb: Optional[torch.Tensor] = None):
+    def __init__(
+        self,
+        layer: TransformerLayer,
+        rotary_pos_emb: Optional[torch.Tensor] = None,
+        packed_seq_params: Optional[PackedSeqParams] = None,
+    ):
         super().__init__()
         self.layer = layer
         self.rotary_pos_emb = rotary_pos_emb
+        self.packed_seq_params = packed_seq_params
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         out, _ = self.layer(
             hidden_states=hidden_states,
             attention_mask=None,
             rotary_pos_emb=self.rotary_pos_emb,
+            packed_seq_params=self.packed_seq_params,
         )
         return out
 
@@ -70,13 +78,18 @@ def build_cyclescale_megatron_layers(
     layer_spec: ModuleSpec,
     device: torch.device,
     rotary_pos_emb: Optional[torch.Tensor] = None,
+    packed_seq_params: Optional[PackedSeqParams] = None,
 ) -> Dict[int, MegatronLayerWrapper]:
     """Instantiate Megatron-Core TransformerLayers only for physical layer_ids owned by `rank`."""
     local_layers: Dict[int, MegatronLayerWrapper] = {}
     for local_idx, lid in enumerate(plan.placement.rank_layers[rank], start=1):
         layer = TransformerLayer(config=config, submodules=layer_spec.submodules, layer_number=local_idx)
         layer = layer.to(device=device, dtype=config.params_dtype)
-        local_layers[lid] = MegatronLayerWrapper(layer=layer, rotary_pos_emb=rotary_pos_emb)
+        local_layers[lid] = MegatronLayerWrapper(
+            layer=layer,
+            rotary_pos_emb=rotary_pos_emb,
+            packed_seq_params=packed_seq_params,
+        )
     return local_layers
 
 
