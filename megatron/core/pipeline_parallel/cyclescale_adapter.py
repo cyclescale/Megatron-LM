@@ -50,7 +50,9 @@ class MegatronWGradController:
         self._pending: Deque[int] = deque()
         self._active_node_id: Optional[int] = None
 
-    def set_delay(self, enabled: bool, node_id: int = -1) -> None:
+    def set_delay(
+        self, enabled: bool, node_id: int = -1, layer_ids: Tuple[int, ...] = ()
+    ) -> None:
         if enabled and node_id >= 0:
             self._pending.append(node_id)
 
