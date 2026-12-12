@@ -67,8 +67,20 @@ class MegatronWGradController:
             self._run_layer_dw(self._local_layers[lid])
 
     def flush_coalesced(self, count: int) -> None:
-        for _ in range(count):
-            self.flush_one()
+        if not self._pending or count <= 0:
+            return
+        target_layers = self._nodes[self._pending[0]].layer_ids
+        remaining: Deque[int] = deque()
+        taken = 0
+        while self._pending:
+            nid = self._pending.popleft()
+            if taken < count and self._nodes[nid].layer_ids == target_layers:
+                for lid in reversed(self._nodes[nid].layer_ids):
+                    self._run_layer_dw(self._local_layers[lid])
+                taken += 1
+            else:
+                remaining.append(nid)
+        self._pending = remaining
 
 
 def build_cyclescale_megatron_layers(
