@@ -1,12 +1,14 @@
 # Copyright (c) 2026, CycleScale Contributors. All rights reserved.
 
 from collections import deque
-from typing import Deque, Dict, List, Optional, Tuple
+from typing import Deque, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.distributed as dist
 import torch.nn as nn
 
+from cyclescale.async_runtime import AsyncPipelineRuntime
+from cyclescale.compiler import CompiledSchedule
 from cyclescale.optimizer import CrossPPOptimizerSharder
 from cyclescale.runtime import PipelineRuntime
 from cyclescale.schedule import ExecutionPlan
@@ -43,12 +45,20 @@ class MegatronLayerWrapper(nn.Module):
 class MegatronWGradController:
     """Bridges CycleScale B/W split actions to Megatron-Core's native `backward_dw()`."""
 
-    def __init__(self, plan: ExecutionPlan, rank: int, local_layers: Dict[int, MegatronLayerWrapper]):
-        self._nodes = plan.nodes
+    def __init__(
+        self,
+        plan: Union[ExecutionPlan, CompiledSchedule],
+        rank: int,
+        local_layers: Dict[int, MegatronLayerWrapper],
+    ):
+        self._stage_layers: Dict[int, Tuple[int, ...]] = (
+            {st.stage_id: st.layer_ids for st in plan.stages}
+            if isinstance(plan, CompiledSchedule)
+            else {n.node_id: n.layer_ids for n in plan.nodes}
+        )
         self._rank = rank
         self._local_layers = local_layers
         self._pending: Deque[int] = deque()
-        self._active_node_id: Optional[int] = None
 
     def set_delay(
         self, enabled: bool, node_id: int = -1, layer_ids: Tuple[int, ...] = ()
@@ -65,19 +75,19 @@ class MegatronWGradController:
         if not self._pending:
             return
         node_id = self._pending.popleft()
-        for lid in reversed(self._nodes[node_id].layer_ids):
+        for lid in reversed(self._stage_layers[node_id]):
             self._run_layer_dw(self._local_layers[lid])
 
-    def flush_coalesced(self, count: int) -> None:
+    def flush_coalesced(self, count: int, target_key: Tuple[int, ...] = ()) -> None:
         if not self._pending or count <= 0:
             return
-        target_layers = self._nodes[self._pending[0]].layer_ids
+        target_layers = target_key if target_key else self._stage_layers[self._pending[0]]
         remaining: Deque[int] = deque()
         taken = 0
         while self._pending:
             nid = self._pending.popleft()
-            if taken < count and self._nodes[nid].layer_ids == target_layers:
-                for lid in reversed(self._nodes[nid].layer_ids):
+            if taken < count and self._stage_layers[nid] == target_layers:
+                for lid in reversed(self._stage_layers[nid]):
                     self._run_layer_dw(self._local_layers[lid])
                 taken += 1
             else:
@@ -86,7 +96,7 @@ class MegatronWGradController:
 
 
 def build_cyclescale_megatron_layers(
-    plan: ExecutionPlan,
+    plan: Union[ExecutionPlan, CompiledSchedule],
     rank: int,
     config: TransformerConfig,
     layer_spec: ModuleSpec,
@@ -95,8 +105,9 @@ def build_cyclescale_megatron_layers(
     packed_seq_params: Optional[PackedSeqParams] = None,
 ) -> Dict[int, MegatronLayerWrapper]:
     """Instantiate Megatron-Core TransformerLayers only for physical layer_ids owned by `rank`."""
+    rank_layers = plan.rank_layers[rank] if isinstance(plan, CompiledSchedule) else plan.placement.rank_layers[rank]
     local_layers: Dict[int, MegatronLayerWrapper] = {}
-    for local_idx, lid in enumerate(plan.placement.rank_layers[rank], start=1):
+    for local_idx, lid in enumerate(rank_layers, start=1):
         layer = TransformerLayer(config=config, submodules=layer_spec.submodules, layer_number=local_idx)
         layer = layer.to(device=device, dtype=config.params_dtype)
         local_layers[lid] = MegatronLayerWrapper(
@@ -108,7 +119,7 @@ def build_cyclescale_megatron_layers(
 
 
 def build_cyclescale_megatron_runtime(
-    plan: ExecutionPlan,
+    plan: Union[ExecutionPlan, CompiledSchedule],
     rank: int,
     pp_group: dist.ProcessGroup,
     local_layers: Dict[int, MegatronLayerWrapper],
@@ -116,30 +127,46 @@ def build_cyclescale_megatron_runtime(
     dtype: torch.dtype,
     device: torch.device,
     lr: float = 1e-4,
-) -> Tuple[PipelineRuntime, CrossPPOptimizerSharder]:
-    """Build paired PipelineRuntime and CrossPPOptimizerSharder for a Megatron-Core ExecutionPlan."""
-    use_dw = plan.schedule_name in ("cyclescale", "unrolled_dualpipev")
-    wgrad_ctrl = MegatronWGradController(plan, rank, local_layers) if use_dw else None
-
+) -> Tuple[Union[PipelineRuntime, AsyncPipelineRuntime], CrossPPOptimizerSharder]:
+    """Build paired CycleScale runtime (v1 or v2 async) and CrossPPOptimizerSharder for Megatron-Core."""
     def mse_loss(out: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         return torch.nn.functional.mse_loss(out.float(), target.float())
 
-    runtime = PipelineRuntime(
-        plan=plan,
-        rank=rank,
-        pp_group=pp_group,
-        local_layers=local_layers,
-        tensor_shape=tensor_shape,
-        dtype=dtype,
-        device=device,
-        wgrad_controller=wgrad_ctrl,
-        loss_fn=mse_loss,
-    )
+    if isinstance(plan, CompiledSchedule):
+        wgrad_ctrl = MegatronWGradController(plan, rank, local_layers)
+        runtime: Union[PipelineRuntime, AsyncPipelineRuntime] = AsyncPipelineRuntime(
+            schedule=plan,
+            rank=rank,
+            pp_group=pp_group,
+            local_layers=local_layers,
+            tensor_shape=tensor_shape,
+            dtype=dtype,
+            device=device,
+            wgrad_controller=wgrad_ctrl,
+            loss_fn=mse_loss,
+        )
+        shards = plan.optimizer_shards
+    else:
+        use_dw = plan.schedule_name in ("cyclescale", "unrolled_dualpipev")
+        wgrad_ctrl = MegatronWGradController(plan, rank, local_layers) if use_dw else None
+        runtime = PipelineRuntime(
+            plan=plan,
+            rank=rank,
+            pp_group=pp_group,
+            local_layers=local_layers,
+            tensor_shape=tensor_shape,
+            dtype=dtype,
+            device=device,
+            wgrad_controller=wgrad_ctrl,
+            loss_fn=mse_loss,
+        )
+        shards = plan.placement.optimizer_shards
+
     optimizer = CrossPPOptimizerSharder(
         rank=rank,
         pp_group=pp_group,
         local_layer_modules=local_layers,
-        shards=plan.placement.optimizer_shards,
+        shards=shards,
         lr=lr,
     )
     return runtime, optimizer
